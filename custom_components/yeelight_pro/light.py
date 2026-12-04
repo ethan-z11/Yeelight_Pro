@@ -99,7 +99,8 @@ class XLightEntity(XEntity, LightEntity, RestoreEntity):
         async def set_state():
             await asyncio.sleep(max(0, delay - diff + 0.01))
             super().async_set_state(data)
-            self.async_write_ha_state()
+            if self.added:
+                self.async_write_ha_state()
 
         if delay > 0 and diff < delay:
             check_attrs = [ATTR_BRIGHTNESS, 'color_temp', ATTR_COLOR_TEMP_KELVIN]

@@ -108,7 +108,8 @@ class XCoverEntity(XEntity, CoverEntity, RestoreEntity):
             'tilt': self._attr_current_cover_tilt_position,
             'is_closed': self._attr_is_closed
         })
-        self.async_write_ha_state()
+        if self.added:
+            self.async_write_ha_state()
 
     @callback
     def async_restore_last_state(self, state: str, attrs: dict):

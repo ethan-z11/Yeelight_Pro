@@ -3,7 +3,7 @@ import asyncio
 import datetime
 import voluptuous as vol
 
-from homeassistant.helpers import service
+from homeassistant.helpers import discovery, service
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.const import (
     CONF_HOST,
@@ -67,7 +67,7 @@ async def async_setup(hass: HomeAssistant, hass_config: dict):
 
         await asyncio.gather(
             *[
-                hass.helpers.discovery.async_load_platform(domain, DOMAIN, gwc, gwc)
+                discovery.async_load_platform(hass, domain, DOMAIN, gwc, gwc)
                 for domain in SUPPORTED_DOMAINS
             ]
         )
@@ -224,15 +224,25 @@ class XEntity(Entity):
         self._attr_translation_key = self._option.get('translation_key', conv.attr)
         self._attr_native_unit_of_measurement = self._option.get('unit')
 
-        via_device = None
-        if not isinstance(device, (GatewayDevice, WifiPanelDevice)):
-            via_device = (DOMAIN, device.gateway.device.id)
+        via_device_id = None
+        if not isinstance(device, (GatewayDevice, WifiPanelDevice)) and self.hass:
+            gateway = device.gateway
+            if gateway and gateway.device:
+                via_devices = dr.async_get(self.hass).async_get_devices(
+                    identifiers={(DOMAIN, gateway.device.id)}
+                )
+                if via_devices:
+                    via_device_id = via_devices[0].id
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device.id)},
             name=device.name,
-            model=device.pid or device.type or '',
-            via_device=via_device,
-            sw_version=device.firmware_version,
+            model=str(device.pid or device.type or ''),
+            via_device_id=via_device_id,
+            sw_version=(
+                str(device.firmware_version)
+                if device.firmware_version is not None
+                else None
+            ),
             manufacturer=DEFAULT_NAME,
         )
         self._attr_extra_state_attributes = {}

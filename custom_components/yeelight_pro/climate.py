@@ -53,7 +53,7 @@ class XClimateEntity(XEntity, ClimateEntity):
     _attr_target_temperature_step = 1.0
     _attr_min_temp = 16.0
     _attr_max_temp = 32.0
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     
     def __init__(self, device: XDevice, conv: Converter, option=None):
         super().__init__(device, conv, option)
@@ -66,8 +66,8 @@ class XClimateEntity(XEntity, ClimateEntity):
         self._attr_hvac_mode = HVACMode.OFF  
         self._attr_hvac_action = HVACAction.OFF  
         self._attr_fan_mode = "medium"       
-        self._attr_current_temperature = None
-        self._attr_target_temperature = 24.0 
+        self._attr_native_current_temperature = None
+        self._attr_native_target_temperature = 24.0
         
         self._last_power_state = False
         self._last_mode = None
@@ -170,16 +170,16 @@ class XClimateEntity(XEntity, ClimateEntity):
         if temp_key in data:
             temp = data[temp_key]
             if isinstance(temp, (int, float)) and 16 <= temp <= 32:
-                if self._attr_current_temperature != temp:
-                    self._attr_current_temperature = temp
+                if self._attr_native_current_temperature != temp:
+                    self._attr_native_current_temperature = temp
                     has_update = True
 
         target_temp_key = f"{prefix}actt"
         if target_temp_key in data:
             temp = data[target_temp_key]
             if isinstance(temp, (int, float)) and 16 <= temp <= 32:
-                if self._attr_target_temperature != temp:
-                    self._attr_target_temperature = temp
+                if self._attr_native_target_temperature != temp:
+                    self._attr_native_target_temperature = temp
                     has_update = True
 
         fan_key = f"{prefix}acf"
@@ -189,7 +189,7 @@ class XClimateEntity(XEntity, ClimateEntity):
                 self._attr_fan_mode = fan_mode
                 has_update = True
 
-        if has_update:
+        if has_update and self.added:
             self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -238,7 +238,7 @@ class XClimateEntity(XEntity, ClimateEntity):
             _LOGGER.debug('%s: Setting temperature to: %s', self.entity_id, temperature)
             await self.device_send_props({f"{prefix}actt": int(temperature)})
             
-            self._attr_target_temperature = temperature
+            self._attr_native_target_temperature = temperature
             self.async_write_ha_state()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:

@@ -73,7 +73,8 @@ class XActionEntity(XEntity, SensorEntity):
     async def clear_state(self):
         await asyncio.sleep(0.3)
         self._attr_native_value = ''
-        self.async_write_ha_state()
+        if self.added:
+            self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self):
         if self.clear_task:

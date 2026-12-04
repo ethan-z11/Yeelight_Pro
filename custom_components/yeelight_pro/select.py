@@ -51,7 +51,7 @@ class XSelectEntity(XEntity, SelectEntity):
             val = data.get('heater_level')
             self._attr_current_option = self._map.get(val)
         
-        if self._attr_current_option:
+        if self._attr_current_option and self.added:
             self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:

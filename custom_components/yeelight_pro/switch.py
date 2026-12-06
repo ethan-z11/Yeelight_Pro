@@ -35,7 +35,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
 
 
 class XSwitchEntity(XEntity, SwitchEntity, RestoreEntity):
-    _attr_is_on = None
+    _attr_is_on = False
 
     @callback
     def async_set_state(self, data: dict):

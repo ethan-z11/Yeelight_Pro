@@ -6,7 +6,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'Converter', 'BoolConv', 'MapConv', 'DurationConv',
-    'PropConv', 'PropBoolConv', 'PropMapConv',
+    'PropConv', 'PropBoolConv', 'PropMapConv', 'PropScaleConv',
     'BrightnessConv', 'ColorTempKelvin', 'ColorRgbConv',
     'EventConv', 'MotorConv', 'CoverPositionConv', 'CoverStateConv',
     'TiltAngleConv', 'SceneConv',
@@ -76,6 +76,20 @@ class DurationConv(Converter):
 
 class PropConv(Converter):
     pass
+
+
+@dataclass
+class PropScaleConv(PropConv):
+    scale: float = 100.0
+
+    def decode(self, device: "XDevice", payload: dict, value: Any):
+        try:
+            payload[self.attr] = round(float(value) / self.scale, 2)
+        except (TypeError, ValueError):
+            return
+
+    def encode(self, device: "XDevice", payload: dict, value: Any):
+        super().encode(device, payload, int(round(float(value) * self.scale)))
 
 
 class PropBoolConv(BoolConv, PropConv):

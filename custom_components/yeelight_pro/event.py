@@ -53,3 +53,4 @@ class YeelightProEvent(XEntity, EventEntity):
                 mapped_type = type_map[event_type]
                 if mapped_type in self._attr_event_types and self.added:
                     self._trigger_event(mapped_type, event_data)
+                    self.async_write_ha_state()

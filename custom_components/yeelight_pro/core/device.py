@@ -1,8 +1,12 @@
 import asyncio
 import logging
+import re
 from enum import IntEnum
 from .converters.base import *
 from .converters.base import TiltAngleConv
+from .const import DOMAIN
+
+from homeassistant.helpers import entity_registry as er
 
 from typing import Dict, List, TYPE_CHECKING
 
@@ -15,6 +19,15 @@ from homeassistant.components.light import ColorMode
 from homeassistant.const import UnitOfTemperature
 
 _LOGGER = logging.getLogger(__name__)
+
+BOX_PID = 17000064
+SOCKET_PID = 17000033
+D_PANEL_PID = 17000053
+CHANNEL_NAMES = [
+    '一', '二', '三', '四', '五', '六', '七', '八',
+    '九', '十', '十一', '十二', '十三', '十四', '十五', '十六',
+]
+CHANNEL_RANGE_RE = re.compile(r'-(\d+)-(\d+)$')
 
 
 class NodeType(IntEnum):
@@ -46,7 +59,12 @@ class DeviceType(IntEnum):
     MOTION_WITH_LIGHT = 134
     ILLUMINATION_SENSOR = 135
     TEMPERATURE_HUMIDITY = 136
+    CAMERA = 2048
     BATH_HEATER = 2049
+    BOX_CHANNEL = 2050
+    FAN = 2054
+    TEMPERATURE_SENSOR = 2056
+    HUMIDITY_SENSOR = 2057
     AUDIO_DEVICE = 30
 
 
@@ -58,6 +76,28 @@ DEVICE_TYPE_LIGHTS = [
     DeviceType.LIGHT_WITH_ZOOM_CT,
 ]
 
+DEVICE_TYPE_ALIASES = {
+    22: 6,
+    137: 128,
+    138: 129,
+}
+
+
+def resolve_device_type(node: dict):
+    raw = node.get('type')
+    if isinstance(raw, str) and not raw.isdigit():
+        return raw
+    for key in ('pt', 'type'):
+        value = node.get(key)
+        if value is None:
+            continue
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return value
+        return DEVICE_TYPE_ALIASES.get(value, value)
+    return 0
+
 
 class XDevice:
     hass: "HomeAssistant" = None
@@ -67,7 +107,7 @@ class XDevice:
         self.id = int(node['id'])
         self.nt = node.get('nt', 0)
         self.pid = node.get('pid')
-        self.type = node.get('type', node.get('pt', 0))
+        self.type = resolve_device_type(node)
         self.pt = node.get('pt')
         self.name = node.get('n', '')
         self.prop = {}
@@ -119,12 +159,22 @@ class XDevice:
                 dvc = CoverDevice(node)
             elif dvc.type in [DeviceType.BATH_HEATER]:
                 dvc = BathHeaterDevice(node)
+            elif dvc.type in [DeviceType.FAN]:
+                dvc = FanDevice(node)
+            elif dvc.type in [DeviceType.TEMPERATURE_SENSOR]:
+                dvc = TemperatureSensorDevice(node)
+            elif dvc.type in [DeviceType.HUMIDITY_SENSOR]:
+                dvc = HumiditySensorDevice(node)
             elif dvc.type in [DeviceType.VRF, DeviceType.AIR_CONDITIONER]:
                 dvc = AirConditionDevice(node)
             elif dvc.type in [DeviceType.SIMPLE_SWITCH, 18]:
                 dvc = SimpleSwitchDevice(node)               
             elif dvc.type in [DeviceType.AUDIO_DEVICE, 30]:
                 dvc = AudioDevice(node)
+            elif dvc.type in [DeviceType.CAMERA, 2048]:
+                dvc = CameraDevice(node)
+            elif dvc.type in [DeviceType.BOX_CHANNEL]:
+                dvc = BoxChannelDevice(node)
             else:
                 _LOGGER.warning('Unsupported device: %s', node)
                 return None
@@ -190,6 +240,34 @@ class XDevice:
     @property
     def unique_id(self):
         return f'{self.type}_{self.id}'
+
+    @property
+    def group_info(self):
+        if self.gateway:
+            return self.gateway.groups.get(self.id)
+        return None
+
+    @property
+    def channel_range(self):
+        if m := CHANNEL_RANGE_RE.search(self.name or ''):
+            return int(m.group(1)), int(m.group(2))
+        return None
+
+    @property
+    def channel_offset(self):
+        rng = self.channel_range
+        return rng[0] - 1 if rng else 0
+
+    def channel_name(self, index):
+        if 1 <= index <= len(CHANNEL_NAMES):
+            return f'{CHANNEL_NAMES[index - 1]}键'
+        return f'{index}键'
+
+    @property
+    def channel_index(self):
+        if m := re.search(r'-(\d+)$', self.name or ''):
+            return int(m.group(1))
+        return self.id >> 56
 
     def entity_id(self, conv: Converter):
         return f'{conv.domain}.yp{self.unique_id}_{conv.attr}'
@@ -311,6 +389,7 @@ class LightDevice(XDevice):
         self.add_converter(PropBoolConv('light', 'light', prop='p'))
         self.add_converter(DurationConv('delay', parent='light'))
         self.add_converter(DurationConv('delayoff', 'number', readable=False))
+        self.converters['delayoff'].option = {'category': 'config', 'enabled_default': False}
         self.add_converter(DurationConv('transition', prop='duration', parent='light'))
         if ColorMode.BRIGHTNESS in self.color_modes:
             self.add_converter(BrightnessConv('brightness', prop='l', parent='light'))
@@ -320,6 +399,10 @@ class LightDevice(XDevice):
             self.add_converter(ColorRgbConv('rgb_color', prop='c', parent='light'))
         if self.type == DeviceType.LIGHT_WITH_ZOOM_CT:
             self.add_converter(PropConv('angel', 'number'))
+        if self.pid == BOX_PID:
+            self.converters['light'].option = {'name': '照明'}
+        elif self.pid == SOCKET_PID:
+            self.converters['light'].option = {'name': '灯'}
 
     @property
     def color_modes(self):
@@ -357,12 +440,30 @@ class SwitchSensorDevice(ActionDevice):
 class RelayDevice(XDevice):
     def setup_converters(self):
         super().setup_converters()
-        switches = self.switches
-        if len(switches) == 1:
-            self.add_converter(PropBoolConv('switch', 'switch', prop='1-p'))
+        for i, p in self.switches.items():
+            attr = 'switch' if i == 1 else f'switch{i}'
+            self.add_converter(PropBoolConv(attr, 'switch', prop=f'{i}-p'))
+            self.converters[attr].option = {'name': self.channel_name(self.channel_offset + i)}
+
+    async def setup_entities(self):
+        self.migrate_switch_unique_id()
+        await super().setup_entities()
+
+    def migrate_switch_unique_id(self):
+        if not self.hass or 'switch' not in self.converters:
+            return
+        registry = er.async_get(self.hass)
+        old_entity_id = registry.async_get_entity_id(
+            'switch', DOMAIN, f'{self.id}-switch1'
+        )
+        if not old_entity_id:
+            return
+        if registry.async_get_entity_id('switch', DOMAIN, f'{self.id}-switch'):
+            registry.async_remove(old_entity_id)
         else:
-            for i, p in self.switches.items():
-                self.add_converter(PropBoolConv(f'switch{i}', 'switch', prop=f'{i}-p'))
+            registry.async_update_entity(
+                old_entity_id, new_unique_id=f'{self.id}-switch'
+            )
 
     @property
     def switches(self):
@@ -382,14 +483,15 @@ class SwitchPanelDevice(RelayDevice, SwitchSensorDevice):
         super().setup_converters()
         SwitchSensorDevice.setup_converters(self)
 
-        switches = self.switches
-        if len(switches) == 1:
-            self.add_converter(PropBoolConv('switch', 'switch', prop='1-sp'))
-        else:
-            for i, p in self.switches.items():
-                self.add_converter(PropBoolConv(f'switch{i}', 'switch', prop=f'{i}-sp'))
+        for i, p in self.switches.items():
+            attr = 'switch' if i == 1 else f'switch{i}'
+            self.add_converter(PropBoolConv(attr, 'switch', prop=f'{i}-sp'))
+            self.converters[attr].option = {'name': self.channel_name(self.channel_offset + i)}
         if '0-blp' in self.prop_params:
             self.add_converter(PropBoolConv('backlight', 'light', prop='0-blp'))
+            rng = self.channel_range
+            name = '指示灯' if not rng else f'指示灯{(rng[0] + 1) // 2}'
+            self.converters['backlight'].option = {'name': name}
 
     def switch_power(self, index=1):
         return self.prop_params.get(f'{index}-sp')
@@ -401,6 +503,8 @@ class RelayDoubleDevice(XDevice):
             PropBoolConv('switch1', 'switch', prop='1-p'),
             PropBoolConv('switch2', 'switch', prop='2-p')
         )
+        self.converters['switch1'].option = {'name': self.channel_name(self.channel_offset + 1)}
+        self.converters['switch2'].option = {'name': self.channel_name(self.channel_offset + 2)}
 
 
 class KnobDevice(SwitchSensorDevice):
@@ -416,6 +520,7 @@ class MotionDevice(XDevice):
         self.add_converter(Converter('motion', 'binary_sensor'))
         if 'mv' in params:
             self.add_converter(PropBoolConv('motion', 'binary_sensor', prop='mv'))
+        self.converters['motion'].option = {'name': '传感器'}
 
         if 'approach' in params:
             self.add_converter(PropBoolConv('approach', 'binary_sensor', prop='approach'))
@@ -433,6 +538,13 @@ class MotionDevice(XDevice):
                 'unit': 'lx',
             }
 
+        if 'ebl' in params:
+            self.add_converter(PropConv('ebl', 'sensor', prop='ebl'))
+            self.converters['ebl'].option = {
+                'name': '亮度等级',
+                'category': 'diagnostic',
+            }
+
 
 class ContactDevice(XDevice):
     def setup_converters(self):
@@ -440,6 +552,8 @@ class ContactDevice(XDevice):
         self.add_converter(Converter('contact', 'binary_sensor'))
         self.add_converter(EventConv('contact.open'))
         self.add_converter(EventConv('contact.close'))
+        if self.pid == BOX_PID:
+            self.converters['contact'].option = {'name': '仓门'}
 
 
 class CoverDevice(XDevice):
@@ -589,10 +703,51 @@ class BathHeaterDevice(XDevice):
             'name': f'{self.name} 目标环境温度',
         }
         
+class FanDevice(XDevice):
+    def setup_converters(self):
+        super().setup_converters()
+        self.add_converter(PropBoolConv('fan', 'fan', prop='p'))
+        self.add_converter(PropConv('level', None, prop='lv', parent='fan'))
+        self.converters['fan'].option = {'name': '风扇' if self.pid == BOX_PID else f'{self.name} 风扇'}
+
+
+class TemperatureSensorDevice(XDevice):
+    def setup_converters(self):
+        super().setup_converters()
+        self.add_converter(PropScaleConv('temperature', 'sensor', prop='t'))
+        self.converters['temperature'].option = {
+            'name': '温度' if self.pid == BOX_PID else f'{self.name} 温度',
+            'class': 'temperature',
+            'unit': UnitOfTemperature.CELSIUS,
+        }
+
+
+class HumiditySensorDevice(XDevice):
+    def setup_converters(self):
+        super().setup_converters()
+        self.add_converter(PropScaleConv('humidity', 'sensor', prop='h'))
+        self.converters['humidity'].option = {
+            'name': '湿度' if self.pid == BOX_PID else f'{self.name} 湿度',
+            'class': 'humidity',
+            'unit': '%',
+        }
+
+
 class SimpleSwitchDevice(XDevice):
     def setup_converters(self):
         super().setup_converters()
-        self.add_converter(PropBoolConv('switch', 'switch', prop='p'))
+        prop = 'p'
+        if self.pid == D_PANEL_PID:
+            params = self.prop_params
+            for key in ('p', 'sp', '1-p', '1-sp'):
+                if key in params:
+                    prop = key
+                    break
+        self.add_converter(PropBoolConv('switch', 'switch', prop=prop))
+        if self.pid == D_PANEL_PID:
+            self.converters['switch'].option = {'name': self.channel_name(self.channel_index)}
+        else:
+            self.converters['switch'].option = {'name': '开关'}
 
 
 class AudioDevice(XDevice):
@@ -642,3 +797,54 @@ class AudioDevice(XDevice):
         self.converters['amicech'].max = 40.0
         self.converters['amicech'].step = 1.0
         self.converters['amicech'].option = {'name': '效果音量'}
+
+
+class CameraDevice(XDevice):
+    def __init__(self, node: dict):
+        super().__init__(node)
+        if 'o' in node:
+            self.prop['o'] = node['o']
+        if node.get('params'):
+            self.prop['params'] = node['params']
+            self.setup_converters()
+
+    def setup_converters(self):
+        super().setup_converters()
+        self.add_converter(BoolConv('online', 'binary_sensor', prop='o'))
+        self.converters['online'].option = {
+            'name': '在线',
+            'class': 'connectivity',
+            'category': 'diagnostic',
+        }
+        if 'mv' in self.prop_params:
+            self.add_converter(PropBoolConv('motion', 'binary_sensor', prop='mv'))
+            self.converters['motion'].option = {'name': '传感器', 'class': 'motion'}
+
+    async def setup_entities(self):
+        await super().setup_entities()
+        if self.prop:
+            self.update(self.decode(self.prop))
+
+
+class BoxChannelDevice(XDevice):
+    def __init__(self, node: dict):
+        super().__init__(node)
+        if 'o' in node:
+            self.prop['o'] = node['o']
+        if node.get('params'):
+            self.prop['params'] = node['params']
+            self.setup_converters()
+
+    def setup_converters(self):
+        super().setup_converters()
+        self.add_converter(BoolConv('online', 'binary_sensor', prop='o'))
+        self.converters['online'].option = {
+            'name': f'通道{self.channel_index} 在线',
+            'class': 'connectivity',
+            'category': 'diagnostic',
+        }
+
+    async def setup_entities(self):
+        await super().setup_entities()
+        if self.prop:
+            self.update(self.decode(self.prop))

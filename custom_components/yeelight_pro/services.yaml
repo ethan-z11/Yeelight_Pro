@@ -24,3 +24,12 @@ send_command:
       example: true
       selector:
         boolean:
+
+get_gateway_health:
+  description: Get gateway connection health
+  fields:
+    host:
+      description: Gateway host
+      example: 192.168.2.22
+      selector:
+        text:

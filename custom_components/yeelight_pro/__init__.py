@@ -1,6 +1,7 @@
 import logging
 import asyncio
 import datetime
+import json
 import voluptuous as vol
 
 from homeassistant.helpers import discovery, service
@@ -9,6 +10,7 @@ from homeassistant.const import (
     CONF_HOST,
     EVENT_HOMEASSISTANT_STOP,
     SERVICE_RELOAD,
+    EntityCategory,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity import Entity, DeviceInfo
@@ -101,9 +103,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     return unload_ok
 
 
-async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry):
+async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry) -> bool:
     """Supported from Hass v2022.3"""
-    dr.async_get(hass).async_remove_device(device.id)
+    return True
 
 
 async def async_add_setuper(hass: HomeAssistant, config, domain, setuper):
@@ -163,6 +165,13 @@ class ComponentServices:
             }),
         )
 
+        hass.services.async_register(
+            DOMAIN, 'get_gateway_health', self.async_get_gateway_health,
+            schema=vol.Schema({
+                vol.Optional(CONF_HOST): cv.string,
+            }),
+        )
+
     async def handle_reload_config(self, call):
         config = await async_integration_yaml_config(self.hass, DOMAIN)
         if not config or DOMAIN not in config:
@@ -204,6 +213,23 @@ class ComponentServices:
         })
         return rdt
 
+    async def async_get_gateway_health(self, call):
+        dat = call.data or {}
+        gip = dat.get(CONF_HOST)
+        result = {}
+        for g in self.hass.data[DOMAIN][CONF_GATEWAYS].values():
+            if not isinstance(g, ProGateway):
+                continue
+            if gip and g.host != gip:
+                continue
+            result[g.host] = g.health_snapshot()
+        persistent_notification.async_create(
+            self.hass, json.dumps(result, ensure_ascii=False, indent=2),
+            'Yeelight Pro gateway health', f'{DOMAIN}-health',
+        )
+        self.hass.bus.async_fire(f'{DOMAIN}.gateway_health', result)
+        return result
+
 
 class XEntity(Entity):
     added = False
@@ -220,12 +246,25 @@ class XEntity(Entity):
         self._attr_icon = self._option.get('icon')
         self._attr_entity_picture = self._option.get('picture')
         self._attr_device_class = self._option.get('class')
-        self._attr_entity_category = self._option.get('category')
+        category = self._option.get('category')
+        if isinstance(category, str):
+            category = EntityCategory(category)
+        self._attr_entity_category = category
+        self._attr_entity_registry_enabled_default = self._option.get('enabled_default', True)
         self._attr_translation_key = self._option.get('translation_key', conv.attr)
         self._attr_native_unit_of_measurement = self._option.get('unit')
 
+        group = device.group_info
+        if group:
+            identifiers = {(DOMAIN, group[0])}
+            device_name = group[1]
+            model = group[2] or device.pid or device.type or ''
+        else:
+            identifiers = {(DOMAIN, device.id)}
+            device_name = device.name
+            model = device.pid or device.type or ''
         via_device_id = None
-        if not isinstance(device, (GatewayDevice, WifiPanelDevice)) and self.hass:
+        if not group and not isinstance(device, (GatewayDevice, WifiPanelDevice)) and self.hass:
             gateway = device.gateway
             if gateway and gateway.device:
                 via_devices = dr.async_get(self.hass).async_get_devices(
@@ -234,9 +273,9 @@ class XEntity(Entity):
                 if via_devices:
                     via_device_id = via_devices[0].id
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device.id)},
-            name=device.name,
-            model=str(device.pid or device.type or ''),
+            identifiers=identifiers,
+            name=device_name,
+            model=str(model),
             via_device_id=via_device_id,
             sw_version=(
                 str(device.firmware_version)
@@ -253,6 +292,25 @@ class XEntity(Entity):
     async def async_added_to_hass(self):
         self.added = True
         await super().async_added_to_hass()
+
+    async def async_will_remove_from_hass(self):
+        self.added = False
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str):
+        pass
+
+    @property
+    def available(self) -> bool:
+        gateways = getattr(self.device, 'gateways', None) or []
+        if not gateways:
+            gateway = getattr(self.device, 'gateway', None)
+            if gateway:
+                gateways = [gateway]
+        if not gateways:
+            return True
+        return any(getattr(g, 'available', True) for g in gateways)
 
     @callback
     def async_restore_last_state(self, state: str, attrs: dict):

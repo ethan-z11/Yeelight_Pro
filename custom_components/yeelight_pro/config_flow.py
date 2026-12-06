@@ -48,7 +48,7 @@ class YeelightProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self, config_entry: config_entries.ConfigEntry):
-        self.config_entry = config_entry
+        self._config_entry = config_entry
 
     async def async_step_init(self, user_input=None):
         """Manage the options."""
@@ -61,13 +61,13 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     self.context['last_error'] = str(err)
                 else:
                     self.hass.config_entries.async_update_entry(
-                        self.config_entry, data={**self.config_entry.data, **user_input}
+                        self._config_entry, data={**self._config_entry.data, **user_input}
                     )
                     return self.async_create_entry(title='', data={})
             errors['base'] = 'cannot_access'
         user_input = {
-            **self.config_entry.data,
-            **self.config_entry.options,
+            **self._config_entry.data,
+            **self._config_entry.options,
             **user_input,
         }
         return self.async_show_form(
